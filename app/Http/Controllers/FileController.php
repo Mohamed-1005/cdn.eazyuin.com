@@ -271,44 +271,98 @@ class FileController extends Controller
         return response()->file($dummyImage, [
             'Content-Type'  => 'image/png',
             'Cache-Control' => 'public, max-age=' . $ttl,
+            'CDN-Cache-Control' => 'public, max-age=' . $ttl,
         ]);
     }
 
+    /**
+     * Image pass-through for supplier images (e.g. images.g2a.com in product descriptions).
+     *
+     *   https://cdn.eazyuin.com/external/<crypt(url)>.webp
+     *
+     * Nothing is written to disk: the image is fetched, resized to max 1400px, converted to
+     * WebP and returned with a 1-year public cache header, so Cloudflare keeps the copy and
+     * this server is only hit on a cache miss. Only allowlisted hosts are fetched.
+     */
     public function external(Request $request, string $hash)
     {
+        $hash = preg_replace('~\.(webp|avif|jpe?g|png|gif)$~i', '', $hash);
         $bucket = Bucket::instance();
         $url = $bucket->crypt($hash, false);
 
-        if (!$url || !filter_var($url, FILTER_VALIDATE_URL)) {
-            return $this->dummy(2);
+        if (!$url || !filter_var($url, FILTER_VALIDATE_URL) || !$this->allowedExternalHost($url)) {
+            return $this->dummy(1);
         }
 
         try {
-            $response = Http::timeout(10)->get($url);
+            $response = Http::timeout(15)
+                ->connectTimeout(6)
+                ->withHeaders(['Accept' => 'image/avif,image/webp,image/*;q=0.8'])
+                ->withOptions(['allow_redirects' => ['max' => 3]])
+                ->get($url);
         } catch (Throwable $e) {
-            $msg = $e->getMessage();
-            Log::warning('ERR', ['url' => $url, 'msg' => $msg]);
-            return $this->dummy(4);
+            Log::warning('EXTERNAL-IMAGE-FETCH', ['url' => $url, 'msg' => $e->getMessage()]);
+            return $this->dummy(1);
         }
 
         if (!$response->successful()) {
-            return $this->dummy($response->status() === 404 ? 2 : 4);
+            return $this->dummy($response->status() === 404 ? 6 : 1);
         }
 
         $body = $response->body();
-        if (strlen($body) > 2_000_000) {
-            return $this->dummy(4);
+        if ($body === '' || strlen($body) > 12_000_000) {
+            return $this->dummy(1);
         }
 
-        $mime = finfo_buffer(finfo_open(FILEINFO_MIME_TYPE), $body);
+        $mime = (string) finfo_buffer(finfo_open(FILEINFO_MIME_TYPE), $body);
         if (!str_starts_with($mime, 'image/')) {
-            Log::warning('NOT-IMAGE', ['url' => $url, 'mime' => $mime]);
-            return $this->dummy(4);
+            Log::warning('EXTERNAL-IMAGE-NOT-IMAGE', ['url' => $url, 'mime' => $mime]);
+            return $this->dummy(1);
         }
 
-        return response($body, 200)
-            ->header('Content-Type', $mime)
-            ->header('Cache-Control', 'public, max-age=604800, immutable')
-            ->header('Surrogate-Control', 'max-age=604800');
+        // Resize + WebP once; Cloudflare caches the result. Animated GIFs and SVGs pass through as-is.
+        $outBody = $body;
+        $outMime = $mime;
+        if (!in_array($mime, ['image/gif', 'image/svg+xml'], true) && function_exists('imagewebp')) {
+            try {
+                $size = @getimagesizefromstring($body);
+                if (!$size || ($size[0] * $size[1]) <= 40_000_000) {
+                    $manager = new ImageManager(new Driver());
+                    $image = $manager->read($body);
+                    $image->scaleDown(width: 1400);
+                    $outBody = (string) $image->toWebp(76);
+                    $outMime = 'image/webp';
+                }
+            } catch (Throwable $e) {
+                Log::info('EXTERNAL-IMAGE-CONVERT-SKIPPED', ['url' => $url, 'msg' => $e->getMessage()]);
+                $outBody = $body;
+                $outMime = $mime;
+            }
+        }
+
+        return response($outBody, 200)
+            ->header('Content-Type', $outMime)
+            ->header('Content-Length', (string) strlen($outBody))
+            ->header('Cache-Control', 'public, max-age=31536000, immutable')
+            ->header('CDN-Cache-Control', 'public, max-age=31536000')
+            ->header('X-Content-Type-Options', 'nosniff')
+            ->header('Access-Control-Allow-Origin', '*');
+    }
+
+    private function allowedExternalHost(string $url): bool
+    {
+        $scheme = strtolower((string) parse_url($url, PHP_URL_SCHEME));
+        $host = strtolower((string) parse_url($url, PHP_URL_HOST));
+        if (!in_array($scheme, ['http', 'https'], true) || $host === '') {
+            return false;
+        }
+        $allowed = config('services.external_images.hosts', ['g2a.com']);
+        foreach ((array) $allowed as $domain) {
+            $domain = strtolower(trim((string) $domain));
+            if ($domain !== '' && ($host === $domain || str_ends_with($host, '.' . $domain))) {
+                return true;
+            }
+        }
+        return false;
     }
 }

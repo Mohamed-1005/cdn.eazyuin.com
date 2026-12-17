@@ -17,6 +17,11 @@ return [
         'secret' => env('BUCKET_SECRET', ''),
     ],
 
+    // Hosts the /external/{hash} image pass-through may fetch (subdomains included).
+    'external_images' => [
+        'hosts' => array_filter(array_map('trim', explode(',', env('EXTERNAL_IMAGE_HOSTS', 'g2a.com')))),
+    ],
+
     'postmark' => [
         'key' => env('POSTMARK_API_KEY'),
     ],
